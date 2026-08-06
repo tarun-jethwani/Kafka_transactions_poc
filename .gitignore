@@ -23,3 +23,8 @@ Thumbs.db
 
 kafka-data/
 *.log
+
+# Phase 2: seeded data and Spark streaming checkpoints
+data/
+checkpoints/
+.seeded

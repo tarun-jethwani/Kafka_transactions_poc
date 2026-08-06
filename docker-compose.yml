@@ -59,13 +59,15 @@ services:
       - -c
       - |
         set -e
-        echo 'Creating topic banking-transactions...'
-        /opt/kafka/bin/kafka-topics.sh \
-          --bootstrap-server kafka:19092 \
-          --create --if-not-exists \
-          --topic banking-transactions \
-          --partitions 3 \
-          --replication-factor 1
+        for topic in banking-transactions banking-transactions-enriched; do
+          echo "Creating topic $$topic..."
+          /opt/kafka/bin/kafka-topics.sh \
+            --bootstrap-server kafka:19092 \
+            --create --if-not-exists \
+            --topic "$$topic" \
+            --partitions 3 \
+            --replication-factor 1
+        done
         echo 'Done. Existing topics:'
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --list
     restart: "no"
@@ -82,6 +84,134 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Phase 2: account-graph seed (one-shot), Spark cluster, enrichment app, and
+  # containerized producer / consumer.
+  # ---------------------------------------------------------------------------
+
+  seed-init:
+    build: ./seed
+    container_name: seed-init
+    volumes:
+      - ./data:/data
+    restart: "no"
+
+  producer:
+    build: ./producer
+    container_name: producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      seed-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+      KAFKA_TOPIC: banking-transactions
+      KAFKA_CLIENT_ID: banking-producer
+      EVENTS_PER_SECOND: "5"
+      ACCOUNTS_PARQUET: /data/accounts.parquet
+      MIX_HOP1: "0.4"
+      MIX_HOP2: "0.3"
+      MIX_RELATED_NULL: "0.2"
+      MIX_UNKNOWN_ORIGIN: "0.1"
+    volumes:
+      - ./data:/data:ro
+    restart: unless-stopped
+
+  consumer:
+    build: ./consumer
+    container_name: consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+      # Defaults to the enriched topic so you immediately see hop_n in logs.
+      KAFKA_TOPIC: banking-transactions-enriched
+      KAFKA_GROUP_ID: banking-consumer-enriched
+      KAFKA_AUTO_OFFSET_RESET: earliest
+    restart: unless-stopped
+
+  spark-master:
+    image: bitnami/spark:3.5.3
+    container_name: spark-master
+    environment:
+      SPARK_MODE: master
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+      SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED: "no"
+      SPARK_SSL_ENABLED: "no"
+      SPARK_USER: spark
+    ports:
+      - "8081:8080"   # master web UI (8080 is taken by kafka-ui)
+      - "7077:7077"   # cluster RPC
+
+  spark-worker:
+    image: bitnami/spark:3.5.3
+    container_name: spark-worker
+    depends_on:
+      - spark-master
+    environment:
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_MEMORY: 2G
+      SPARK_WORKER_CORES: "2"
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+      SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED: "no"
+      SPARK_SSL_ENABLED: "no"
+      SPARK_USER: spark
+
+  spark-app:
+    image: bitnami/spark:3.5.3
+    container_name: spark-app
+    hostname: spark-app
+    depends_on:
+      kafka:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      seed-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_started
+      spark-worker:
+        condition: service_started
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+      SOURCE_TOPIC: banking-transactions
+      SINK_TOPIC: banking-transactions-enriched
+      ACCOUNTS_PARQUET: /data/accounts.parquet
+      CHECKPOINT_LOCATION: /checkpoints/hop-enricher
+      STARTING_OFFSETS: latest
+      STREAM_DEBUG_CONSOLE: "0"
+    volumes:
+      - ./spark_app:/app:ro
+      - ./data:/data:ro
+      - ./checkpoints:/checkpoints
+    ports:
+      - "4040:4040"   # Spark application UI for the streaming job
+    command:
+      - /opt/bitnami/spark/bin/spark-submit
+      - --master
+      - spark://spark-master:7077
+      - --deploy-mode
+      - client
+      - --packages
+      - org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3
+      - --conf
+      - spark.driver.host=spark-app
+      - --conf
+      - spark.driver.bindAddress=0.0.0.0
+      - --conf
+      - spark.sql.shuffle.partitions=4
+      - /app/hop_enricher.py
+    restart: on-failure
 
 volumes:
   kafka-data:
