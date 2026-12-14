@@ -138,7 +138,10 @@ services:
     restart: unless-stopped
 
   spark-master:
-    image: bitnami/spark:3.5.3
+    # Bitnami removed free tags from docker.io/bitnami/* in late 2025 as part
+    # of the "Bitnami Secure Images" migration. The historical public tags
+    # were re-published under the bitnamilegacy namespace.
+    image: bitnamilegacy/spark:3.5.3
     container_name: spark-master
     environment:
       SPARK_MODE: master
@@ -152,7 +155,7 @@ services:
       - "7077:7077"   # cluster RPC
 
   spark-worker:
-    image: bitnami/spark:3.5.3
+    image: bitnamilegacy/spark:3.5.3
     container_name: spark-worker
     depends_on:
       - spark-master
@@ -166,9 +169,15 @@ services:
       SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED: "no"
       SPARK_SSL_ENABLED: "no"
       SPARK_USER: spark
+    # Executors run here and must be able to read the parquet the driver points
+    # at (file:/data/accounts.parquet) and read/write the Structured Streaming
+    # checkpoint. Must mirror the mounts on spark-app.
+    volumes:
+      - ./data:/data:ro
+      - ./checkpoints:/checkpoints
 
   spark-app:
-    image: bitnami/spark:3.5.3
+    image: bitnamilegacy/spark:3.5.3
     container_name: spark-app
     hostname: spark-app
     depends_on:
